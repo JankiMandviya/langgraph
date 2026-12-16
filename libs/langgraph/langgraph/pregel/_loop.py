@@ -2096,12 +2096,24 @@ class AsyncPregelLoop(PregelLoop, AbstractAsyncContextManager):
                 matched.append(task)
         return matched
 
+    async def _amatch_pushed_task(
+        self,
+        task: PregelExecutableTask,
+    ) -> None:
+        """Match cached writes for a newly pushed task without rechecking siblings."""
+        if self.cache is None or task.cache_key is None or task.writes:
+            return
+        full_cache_key = (task.cache_key.ns, task.cache_key.key)
+        cache_hit = await self.cache.aget((full_cache_key,))
+        if full_cache_key in cache_hit:
+            task.writes.extend(cache_hit[full_cache_key])
+            self.put_writes(task.id, task.writes, cached=True)
+
     async def aaccept_push(
         self, task: PregelExecutableTask, write_idx: int, call: Call | None = None
     ) -> PregelExecutableTask | None:
         if pushed := super().accept_push(task, write_idx, call):
-            for task in await self.amatch_cached_writes():
-                self.put_writes(task.id, task.writes, cached=True)
+            await self._amatch_pushed_task(pushed)
         return pushed
 
     async def aschedule_error_handler(

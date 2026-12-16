@@ -39,6 +39,7 @@ from langchain_core.tools import tool
 from langchain_core.utils.aiter import aclosing
 from langchain_core.version import VERSION as LANGCHAIN_CORE_VERSION
 from langgraph.cache.base import BaseCache
+from langgraph.cache.memory import InMemoryCache
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
     ChannelVersions,
@@ -55,7 +56,7 @@ from pytest_mock import MockerFixture
 from syrupy import SnapshotAssertion
 from typing_extensions import TypedDict
 
-from langgraph._internal._constants import CONFIG_KEY_NODE_FINISHED, ERROR, PULL
+from langgraph._internal._constants import CONFIG_KEY_NODE_FINISHED, ERROR, PULL, RETURN
 from langgraph._internal._queue import AsyncQueue
 from langgraph.channels.binop import BinaryOperatorAggregate
 from langgraph.channels.delta import DeltaChannel
@@ -6979,6 +6980,74 @@ async def test_multiple_interrupts_functional(
         "values": [2, "a", 4, "b", 6, "c"],
     }
     assert counter == 3
+
+
+async def test_async_push_cache_keys() -> None:
+    requested = 0
+    started: list[int] = []
+    gate = asyncio.Event()
+
+    class CountingCache(InMemoryCache):
+        async def aget(self, keys):
+            nonlocal requested
+            requested += len(keys)
+            return await super().aget(keys)
+
+    @task(cache_policy=CachePolicy())
+    async def child(i: int) -> int:
+        started.append(i)
+        # Keep all earlier misses pending until the last child starts.
+        if len(started) == 8:
+            gate.set()
+        await gate.wait()
+        return i * 2
+
+    @entrypoint(cache=CountingCache())
+    async def graph(n: int) -> list[int]:
+        return await asyncio.gather(*(child(i) for i in range(n)))
+
+    assert await asyncio.wait_for(graph.ainvoke(8), 10) == list(range(0, 16, 2))
+    assert sorted(started) == list(range(8))
+    assert requested == 8
+
+
+async def test_async_push_does_not_recheck_running_sibling() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    executions: list[int] = []
+    requested = []
+
+    class RecordingCache(InMemoryCache):
+        async def aget(self, keys):
+            requested.extend(keys)
+            return await super().aget(keys)
+
+    cache = RecordingCache()
+
+    @task(cache_policy=CachePolicy())
+    async def child(i: int) -> int:
+        executions.append(i)
+        if i == 1:
+            started.set()
+            await release.wait()
+        return i
+
+    @entrypoint(cache=cache)
+    async def graph(i: int) -> list[int]:
+        first = child(i)
+        await started.wait()
+        # Another worker fills the cache while the original child is running.
+        first_key = requested[0]
+        await cache.aset({first_key: ([(RETURN, 99)], None)})
+        second = await child(2)
+        assert requested.count(first_key) == 1
+        # A new call with the same input should still see the late hit.
+        later = await child(i)
+        release.set()
+        return [await first, second, later]
+
+    assert await asyncio.wait_for(graph.ainvoke(1), 10) == [1, 2, 99]
+    assert executions == [1, 2]
 
 
 async def test_multiple_interrupts_functional_cache(
